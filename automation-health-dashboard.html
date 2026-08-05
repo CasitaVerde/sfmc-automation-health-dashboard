@@ -1,0 +1,1764 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<title>Automation Health · Salesforce Marketing Cloud</title>
+<script runat="server">
+Platform.Load("Core", "1.1.5");
+/* ==============================================================
+CONFIGURACIÓN
+============================================================== */
+var CONFIG = {
+/*
+Mantener vacío en el repositorio. Configurar únicamente en una copia privada
+de despliegue y proteger la CloudPage con un control de acceso real.
+*/
+ACCESS_TOKEN: "",
+DEFAULT_LOOKBACK_DAYS: 14, // Historial de ejecuciones
+MAX_AUTOMATION_PAGES: 50,
+MAX_INSTANCE_PAGES: 12,
+BATCH_SIZE: 2500
+};
+var payload = {
+authorized: true,
+generatedAt: String(Platform.Function.SystemDateToLocalDate(Now())),
+lookbackDays: CONFIG.DEFAULT_LOOKBACK_DAYS,
+automations: [],
+instances: [],
+debug: {},
+warnings: [],
+error: null
+};
+function safeString(value) {
+try { return String(value == null ? "" : value); }
+catch (e) { return ""; }
+}
+function pad2(value) {
+value = Number(value);
+return value < 10 ? "0" + value : String(value);
+}
+function toIsoUtc(dateValue) {
+return dateValue.getUTCFullYear() + "-" +
+pad2(dateValue.getUTCMonth() + 1) + "-" +
+pad2(dateValue.getUTCDate()) + "T" +
+pad2(dateValue.getUTCHours()) + ":" +
+pad2(dateValue.getUTCMinutes()) + ":" +
+pad2(dateValue.getUTCSeconds()) + ".000Z";
+}
+function parseLookbackDays() {
+var raw = Platform.Request.GetQueryStringParameter("days");
+var value = parseInt(raw, 10);
+var allowed = { "7": true, "14": true, "30": true };
+return allowed[String(value)] ? value : CONFIG.DEFAULT_LOOKBACK_DAYS;
+}
+function responseStatusIsError(response) {
+if (!response) return true;
+return safeString(response.Status).toLowerCase() === "error";
+}
+/*
+Recupera todas las páginas usando ContinueRequest.
+Este patrón evita fallos que algunas CloudPages presentan con
+getNextBatch(). QueryAllAccounts=false mantiene el contexto de la BU.
+*/
+function retrievePaged(objectType, columns, filter, maxPages) {
+var api = new Script.Util.WSProxy();
+var rows = [];
+var pages = 0;
+var hasMoreRows = true;
+var requestId = null;
+var lastStatus = "Sin respuesta";
+var response = null;
+var limit = maxPages || 10;
+var options = { BatchSize: CONFIG.BATCH_SIZE };
+var requestProperties = { QueryAllAccounts: false };
+while (hasMoreRows && pages < limit) {
+if (requestId) requestProperties.ContinueRequest = requestId;
+response = api.retrieve(
+objectType,
+columns,
+filter || null,
+options,
+requestProperties
+);
+pages++;
+if (!response) {
+hasMoreRows = false;
+break;
+}
+lastStatus = response.Status || "Sin estado";
+if (responseStatusIsError(response)) {
+throw new Error(objectType + " SOAP Error: " + safeString(response.Status));
+}
+if (response.Results && response.Results.length) {
+for (var i = 0; i < response.Results.length; i++) {
+rows.push(response.Results[i]);
+}
+}
+hasMoreRows = response.HasMoreRows === true;
+requestId = response.RequestID || null;
+if (hasMoreRows && !requestId) hasMoreRows = false;
+}
+return {
+rows: rows,
+pages: pages,
+status: lastStatus,
+truncated: hasMoreRows && pages >= limit,
+columns: columns
+};
+}
+function retrieveWithColumnFallback(objectType, columnSets, filter, maxPages, label) {
+var lastError = null;
+for (var i = 0; i < columnSets.length; i++) {
+try {
+var result = retrievePaged(objectType, columnSets[i], filter, maxPages);
+result.columnSet = i + 1;
+return result;
+} catch (error) {
+lastError = error;
+payload.warnings.push(
+label + ": intento " + (i + 1) + " falló: " +
+safeString(error.message || error)
+);
+}
+}
+throw lastError || new Error("No fue posible consultar " + label + ".");
+}
+function buildDebug(result, mode) {
+return {
+count: result.rows.length,
+pages: result.pages,
+status: result.status,
+truncated: result.truncated,
+columnSet: result.columnSet || 1,
+mode: mode
+};
+}
+try {
+var suppliedToken = Platform.Request.GetQueryStringParameter("token");
+/* Un token vacío bloquea el dashboard por defecto. */
+if (!CONFIG.ACCESS_TOKEN || !suppliedToken || suppliedToken !== CONFIG.ACCESS_TOKEN) {
+payload.authorized = false;
+payload.error = "Acceso no autorizado.";
+} else {
+payload.lookbackDays = parseLookbackDays();
+var automationStatusFilter = {
+Property: "Status",
+SimpleOperator: "IN",
+Value: [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+};
+var automationColumnSets = [
+[
+"Name", "Description", "CustomerKey", "ProgramID", "ObjectID",
+"Status", "AutomationType", "IsActive", "CategoryID",
+"LastRunTime", "ScheduledTime", "CreatedDate", "ModifiedDate",
+"LastSaveDate", "RecurrenceID"
+],
+[
+"Name", "Description", "CustomerKey", "ProgramID",
+"Status", "AutomationType", "LastRunTime", "ScheduledTime",
+"ModifiedDate"
+],
+["Name", "CustomerKey", "ProgramID", "Status", "AutomationType"]
+];
+var instanceColumnSets = [
+[
+"Name", "CustomerKey", "AutomationID", "TaskProgramID",
+"ObjectID", "InstanceID", "Status", "StatusMessage",
+"StartTime", "CompletedTime", "ScheduledTime", "CreatedDate",
+"ModifiedDate", "AutomationType", "IsComplete"
+],
+[
+"Name", "CustomerKey", "AutomationID", "ObjectID",
+"Status", "StatusMessage", "StartTime", "CompletedTime",
+"ScheduledTime", "CreatedDate", "AutomationType"
+],
+[
+"Name", "AutomationID", "ObjectID", "Status", "StatusMessage",
+"StartTime", "CompletedTime", "CreatedDate"
+]
+];
+var automationResult = retrieveWithColumnFallback(
+"Automation",
+automationColumnSets,
+automationStatusFilter,
+CONFIG.MAX_AUTOMATION_PAGES,
+"Automation"
+);
+payload.automations = automationResult.rows;
+payload.debug.automations = buildDebug(automationResult, "Todos los estados");
+/* Historial: primero se limita por StartTime para evitar una carga masiva. */
+var cutoff = new Date();
+cutoff.setUTCDate(cutoff.getUTCDate() - payload.lookbackDays);
+var cutoffIso = toIsoUtc(cutoff);
+var instanceDateFilter = {
+Property: "StartTime",
+SimpleOperator: "greaterThanOrEqual",
+Value: cutoffIso
+};
+var instanceResult = null;
+var instanceMode = "StartTime >= " + cutoffIso;
+try {
+instanceResult = retrieveWithColumnFallback(
+"AutomationInstance",
+instanceColumnSets,
+instanceDateFilter,
+CONFIG.MAX_INSTANCE_PAGES,
+"AutomationInstance por fecha"
+);
+} catch (dateError) {
+payload.warnings.push(
+"No se pudo consultar AutomationInstance por fecha. " +
+safeString(dateError.message || dateError)
+);
+}
+/*
+Si la consulta por fecha devuelve muy poco para una BU grande,
+se intenta una recuperación sin filtro. Se conserva el resultado
+que entregue más instancias.
+*/
+if (!instanceResult ||
+(instanceResult.rows.length < 10 && automationResult.rows.length > 100)) {
+try {
+var unfilteredResult = retrieveWithColumnFallback(
+"AutomationInstance",
+instanceColumnSets,
+null,
+CONFIG.MAX_INSTANCE_PAGES,
+"AutomationInstance sin filtro"
+);
+if (!instanceResult || unfilteredResult.rows.length > instanceResult.rows.length) {
+instanceResult = unfilteredResult;
+instanceMode = "Sin filtro; limitado por páginas";
+}
+} catch (unfilteredError) {
+payload.warnings.push(
+"La recuperación alternativa de AutomationInstance falló: " +
+safeString(unfilteredError.message || unfilteredError)
+);
+}
+}
+if (instanceResult) {
+payload.instances = instanceResult.rows;
+payload.debug.instances = buildDebug(instanceResult, instanceMode);
+} else {
+payload.instances = [];
+payload.debug.instances = {
+count: 0,
+pages: 0,
+status: "No disponible",
+truncated: false,
+columnSet: 0,
+mode: "No disponible"
+};
+payload.warnings.push(
+"No fue posible recuperar el historial. Los estados actuales de Automation siguen disponibles."
+);
+}
+if (automationResult.truncated) {
+payload.warnings.push("La lista de automatizaciones alcanzó el límite de páginas configurado.");
+}
+if (instanceResult && instanceResult.truncated) {
+payload.warnings.push("El historial alcanzó el límite de páginas; puede ser parcial.");
+}
+if (payload.instances.length < 10 && payload.automations.length > 100) {
+payload.warnings.push(
+"El historial recuperado es inusualmente bajo frente al número de automatizaciones; revisa permisos, retención y límites de consulta."
+);
+}
+}
+} catch (fatalError) {
+payload.error = safeString(fatalError.message || fatalError);
+}
+Variable.SetValue(
+"@automationHealthPayload",
+Platform.Function.Base64Encode(Stringify(payload))
+);
+</script>
+<style>
+:root {
+--bg: #f5f5f7;
+--surface: rgba(255, 255, 255, 0.78);
+--surface-solid: #ffffff;
+--surface-muted: #f2f2f7;
+--text: #1d1d1f;
+--text-secondary: #6e6e73;
+--text-tertiary: #86868b;
+--border: rgba(0, 0, 0, 0.08);
+--border-strong: rgba(0, 0, 0, 0.13);
+--blue: #0071e3;
+--blue-hover: #0077ed;
+--green: #28a745;
+--orange: #ff9f0a;
+--red: #ff3b30;
+--purple: #af52de;
+--cyan: #32ade6;
+--gray: #8e8e93;
+--shadow: 0 12px 40px rgba(0, 0, 0, 0.07);
+--shadow-soft: 0 4px 18px rgba(0, 0, 0, 0.055);
+--radius-xl: 28px;
+--radius-lg: 20px;
+--radius-md: 14px;
+--radius-sm: 10px;
+--topbar-height: 66px;
+--font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI",
+Arial, sans-serif;
+}
+html[data-theme="dark"] {
+--bg: #000000;
+--surface: rgba(28, 28, 30, 0.78);
+--surface-solid: #1c1c1e;
+--surface-muted: #2c2c2e;
+--text: #f5f5f7;
+--text-secondary: #aeaeb2;
+--text-tertiary: #8e8e93;
+--border: rgba(255, 255, 255, 0.1);
+--border-strong: rgba(255, 255, 255, 0.17);
+--blue: #0a84ff;
+--blue-hover: #409cff;
+--green: #30d158;
+--orange: #ff9f0a;
+--red: #ff453a;
+--purple: #bf5af2;
+--cyan: #64d2ff;
+--gray: #98989d;
+--shadow: 0 14px 44px rgba(0, 0, 0, 0.35);
+--shadow-soft: 0 5px 20px rgba(0, 0, 0, 0.28);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+margin: 0;
+min-height: 100vh;
+color: var(--text);
+background:
+radial-gradient(circle at 15% 0%, rgba(0, 113, 227, 0.11), transparent 30%),
+radial-gradient(circle at 90% 12%, rgba(175, 82, 222, 0.08), transparent 28%),
+var(--bg);
+font-family: var(--font);
+-webkit-font-smoothing: antialiased;
+text-rendering: optimizeLegibility;
+}
+button, input, select { font: inherit; }
+button { -webkit-tap-highlight-color: transparent; }
+.topbar {
+position: sticky;
+top: 0;
+z-index: 50;
+height: var(--topbar-height);
+border-bottom: 1px solid var(--border);
+background: color-mix(in srgb, var(--surface-solid) 75%, transparent);
+backdrop-filter: saturate(180%) blur(24px);
+-webkit-backdrop-filter: saturate(180%) blur(24px);
+}
+.topbar-inner {
+width: min(1480px, calc(100% - 40px));
+height: 100%;
+margin: 0 auto;
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 18px;
+}
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.brand-mark {
+width: 36px;
+height: 36px;
+display: grid;
+place-items: center;
+border-radius: 11px;
+color: #fff;
+background: linear-gradient(145deg, #0a84ff, #5e5ce6);
+box-shadow: 0 8px 20px rgba(10, 132, 255, 0.27);
+}
+.brand-copy { min-width: 0; }
+.brand-title { font-size: 15px; font-weight: 680; letter-spacing: -0.01em; white-space:
+nowrap; }
+.brand-subtitle { color: var(--text-secondary); font-size: 11px; white-space: nowrap; }
+.top-actions { display: flex; align-items: center; gap: 8px; }
+.shell {
+width: min(1480px, calc(100% - 40px));
+margin: 0 auto;
+padding: 52px 0 70px;
+}
+.hero {
+display: grid;
+grid-template-columns: minmax(0, 1fr) auto;
+align-items: end;
+gap: 28px;
+margin-bottom: 28px;
+}
+.eyebrow {
+display: inline-flex;
+align-items: center;
+gap: 7px;
+margin-bottom: 10px;
+color: var(--blue);
+font-size: 12px;
+font-weight: 700;
+letter-spacing: 0.06em;
+text-transform: uppercase;
+}
+.hero h1 {
+margin: 0;
+max-width: 900px;
+font-size: clamp(36px, 5vw, 64px);
+line-height: 0.98;
+letter-spacing: -0.055em;
+font-weight: 760;
+}
+.hero p {
+max-width: 760px;
+margin: 18px 0 0;
+color: var(--text-secondary);
+font-size: 18px;
+line-height: 1.48;
+letter-spacing: -0.015em;
+}
+.generated-card {
+min-width: 260px;
+padding: 18px 20px;
+border: 1px solid var(--border);
+border-radius: var(--radius-lg);
+background: var(--surface);
+backdrop-filter: blur(20px);
+-webkit-backdrop-filter: blur(20px);
+box-shadow: var(--shadow-soft);
+}
+.generated-label { color: var(--text-tertiary); font-size: 11px; font-weight: 700;
+text-transform: uppercase; letter-spacing: .06em; }
+.generated-value { margin-top: 6px; font-size: 14px; font-weight: 640; }
+.live-row { display: flex; align-items: center; gap: 7px; margin-top: 9px; color: var(--green);
+font-size: 12px; font-weight: 650; }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 15%, transparent); }
+.btn {
+min-height: 38px;
+display: inline-flex;
+align-items: center;
+justify-content: center;
+gap: 7px;
+padding: 8px 13px;
+border: 1px solid var(--border);
+border-radius: 999px;
+color: var(--text);
+background: var(--surface);
+cursor: pointer;
+transition: transform .16s ease, background .16s ease, border-color .16s ease, color .16s
+ease;
+backdrop-filter: blur(18px);
+-webkit-backdrop-filter: blur(18px);
+white-space: nowrap;
+}
+.btn:hover { transform: translateY(-1px); border-color: var(--border-strong); }
+.btn:active { transform: scale(.98); }
+.btn-primary { color: #fff; border-color: transparent; background: var(--blue); }
+.btn-primary:hover { background: var(--blue-hover); }
+.btn-icon { width: 38px; padding: 0; }
+.btn svg { width: 16px; height: 16px; }
+.message-stack { display: grid; gap: 10px; margin-bottom: 18px; }
+.message {
+display: none;
+align-items: flex-start;
+gap: 12px;
+padding: 15px 17px;
+border: 1px solid var(--border);
+border-radius: var(--radius-md);
+background: var(--surface);
+box-shadow: var(--shadow-soft);
+}
+.message.show { display: flex; }
+.message-error { border-color: color-mix(in srgb, var(--red) 34%, var(--border)); }
+.message-warning { border-color: color-mix(in srgb, var(--orange) 38%, var(--border)); }
+.message-icon { flex: 0 0 auto; width: 24px; height: 24px; display: grid; place-items: center;
+border-radius: 50%; }
+.message-error .message-icon { color: var(--red); background: color-mix(in srgb, var(--red)
+12%, transparent); }
+.message-warning .message-icon { color: var(--orange); background: color-mix(in srgb,
+var(--orange) 13%, transparent); }
+.message-title { margin-bottom: 3px; font-weight: 680; }
+.message-body { color: var(--text-secondary); font-size: 13px; line-height: 1.45; }
+.kpi-grid {
+display: grid;
+grid-template-columns: repeat(6, minmax(0, 1fr));
+gap: 13px;
+margin-bottom: 18px;
+}
+.kpi {
+position: relative;
+min-height: 142px;
+padding: 19px;
+overflow: hidden;
+border: 1px solid var(--border);
+border-radius: var(--radius-lg);
+background: var(--surface);
+backdrop-filter: blur(20px);
+-webkit-backdrop-filter: blur(20px);
+box-shadow: var(--shadow-soft);
+cursor: pointer;
+transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+.kpi:hover { transform: translateY(-3px); box-shadow: var(--shadow); border-color:
+var(--border-strong); }
+.kpi::after {
+content: "";
+position: absolute;
+right: -24px;
+bottom: -28px;
+width: 90px;
+height: 90px;
+border-radius: 50%;
+background: color-mix(in srgb, var(--accent) 13%, transparent);
+filter: blur(2px);
+}
+.kpi-icon { width: 32px; height: 32px; display: grid; place-items: center; border-radius:
+10px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.kpi-icon svg { width: 17px; height: 17px; }
+.kpi-value { margin-top: 17px; font-size: 31px; font-weight: 730; letter-spacing: -0.045em; }
+.kpi-label { margin-top: 2px; color: var(--text-secondary); font-size: 12px; line-height: 1.25;
+}
+.insights {
+display: grid;
+grid-template-columns: repeat(4, minmax(0, 1fr));
+gap: 12px;
+margin-bottom: 18px;
+}
+.insight {
+display: flex;
+align-items: center;
+gap: 12px;
+min-height: 76px;
+padding: 15px 16px;
+border: 1px solid var(--border);
+border-radius: var(--radius-md);
+background: var(--surface);
+box-shadow: var(--shadow-soft);
+}
+.insight-icon { flex: 0 0 auto; width: 38px; height: 38px; display: grid; place-items: center;
+border-radius: 12px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%,
+transparent); }
+.insight-value { font-size: 20px; font-weight: 720; letter-spacing: -0.025em; }
+.insight-label { margin-top: 1px; color: var(--text-secondary); font-size: 11px; line-height:
+1.3; }
+.panel {
+border: 1px solid var(--border);
+border-radius: var(--radius-xl);
+background: var(--surface);
+backdrop-filter: blur(24px);
+-webkit-backdrop-filter: blur(24px);
+box-shadow: var(--shadow);
+overflow: hidden;
+}
+.panel-toolbar {
+padding: 18px;
+border-bottom: 1px solid var(--border);
+background: color-mix(in srgb, var(--surface-solid) 48%, transparent);
+}
+.scope-row {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 16px;
+margin-bottom: 14px;
+}
+.segmented {
+display: inline-flex;
+gap: 3px;
+padding: 4px;
+border-radius: 12px;
+background: var(--surface-muted);
+}
+.segment {
+min-height: 32px;
+padding: 6px 12px;
+border: 0;
+border-radius: 9px;
+color: var(--text-secondary);
+background: transparent;
+cursor: pointer;
+font-size: 12px;
+font-weight: 620;
+transition: all .15s ease;
+}
+.segment:hover { color: var(--text); }
+.segment.active { color: var(--text); background: var(--surface-solid); box-shadow: 0 2px
+8px rgba(0,0,0,.08); }
+.results-summary { color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
+.results-summary strong { color: var(--text); }
+.filters {
+display: grid;
+grid-template-columns: minmax(260px, 1fr) repeat(4, minmax(145px, auto));
+gap: 9px;
+}
+.control {
+min-height: 42px;
+padding: 9px 12px;
+color: var(--text);
+border: 1px solid var(--border);
+border-radius: 12px;
+background: var(--surface-solid);
+outline: none;
+transition: border-color .15s ease, box-shadow .15s ease;
+}
+.control:focus { border-color: color-mix(in srgb, var(--blue) 55%, var(--border));
+box-shadow: 0 0 0 4px color-mix(in srgb, var(--blue) 12%, transparent); }
+select.control { cursor: pointer; }
+.search-wrap { position: relative; }
+.search-wrap svg { position: absolute; left: 13px; top: 50%; width: 16px; height: 16px;
+color: var(--text-tertiary); transform: translateY(-50%); pointer-events: none; }
+.search-wrap .control { width: 100%; padding-left: 39px; padding-right: 38px; }
+.clear-search { position: absolute; right: 8px; top: 50%; width: 27px; height: 27px; border:
+0; border-radius: 50%; color: var(--text-tertiary); background: transparent; transform:
+translateY(-50%); cursor: pointer; display: none; }
+.clear-search.visible { display: grid; place-items: center; }
+.clear-search:hover { color: var(--text); background: var(--surface-muted); }
+.table-wrap { width: 100%; overflow-x: auto; }
+table { width: 100%; border-collapse: separate; border-spacing: 0; }
+th {
+position: sticky;
+top: 0;
+z-index: 2;
+padding: 12px 14px;
+color: var(--text-tertiary);
+background: color-mix(in srgb, var(--surface-solid) 92%, transparent);
+border-bottom: 1px solid var(--border);
+text-align: left;
+font-size: 10px;
+font-weight: 720;
+letter-spacing: .055em;
+text-transform: uppercase;
+white-space: nowrap;
+}
+td { padding: 13px 14px; border-bottom: 1px solid var(--border); vertical-align: middle;
+font-size: 13px; }
+tbody tr { transition: background .14s ease; }
+tbody tr:hover { background: color-mix(in srgb, var(--blue) 4%, transparent); }
+tbody tr:last-child td { border-bottom: 0; }
+.name-cell { min-width: 310px; max-width: 440px; }
+.automation-name { font-weight: 660; line-height: 1.27; letter-spacing: -0.008em;
+word-break: break-word; }
+.automation-description { margin-top: 4px; max-width: 430px; overflow: hidden; color:
+var(--text-secondary); font-size: 11px; line-height: 1.35; text-overflow: ellipsis; white-space:
+nowrap; }
+.name-meta { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.badge {
+display: inline-flex;
+align-items: center;
+gap: 5px;
+min-height: 23px;
+padding: 3px 8px;
+border: 1px solid color-mix(in srgb, var(--badge-color) 24%, var(--border));
+border-radius: 999px;
+color: var(--badge-color);
+background: color-mix(in srgb, var(--badge-color) 9%, transparent);
+font-size: 10px;
+font-weight: 670;
+line-height: 1;
+white-space: nowrap;
+}
+.badge-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.date-primary { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.date-secondary { margin-top: 3px; color: var(--text-tertiary); font-size: 10px; white-space:
+nowrap; }
+.muted { color: var(--text-tertiary); }
+.health {
+display: inline-flex;
+align-items: center;
+gap: 7px;
+min-width: 112px;
+color: var(--health-color);
+font-size: 11px;
+font-weight: 650;
+}
+.health-icon { width: 22px; height: 22px; display: grid; place-items: center; border-radius:
+7px; background: color-mix(in srgb, var(--health-color) 11%, transparent); }
+.row-action {
+min-height: 32px;
+padding: 6px 11px;
+border: 1px solid var(--border);
+border-radius: 999px;
+color: var(--blue);
+background: transparent;
+cursor: pointer;
+font-size: 11px;
+font-weight: 650;
+white-space: nowrap;
+}
+.row-action:hover { border-color: color-mix(in srgb, var(--blue) 35%, var(--border));
+background: color-mix(in srgb, var(--blue) 7%, transparent); }
+.empty-state { padding: 70px 24px; text-align: center; }
+.empty-icon { width: 58px; height: 58px; display: grid; place-items: center; margin: 0 auto
+15px; border-radius: 18px; color: var(--blue); background: color-mix(in srgb, var(--blue) 10%,
+transparent); }
+.empty-title { font-size: 18px; font-weight: 700; }
+.empty-copy { max-width: 430px; margin: 7px auto 0; color: var(--text-secondary);
+font-size: 13px; line-height: 1.5; }
+.pager {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 16px;
+padding: 15px 18px;
+border-top: 1px solid var(--border);
+background: color-mix(in srgb, var(--surface-solid) 40%, transparent);
+}
+.pager-copy { color: var(--text-secondary); font-size: 12px; }
+.pager-actions { display: flex; align-items: center; gap: 7px; }
+.pager-button { min-width: 34px; min-height: 34px; padding: 6px 10px; border: 1px solid
+var(--border); border-radius: 10px; color: var(--text); background: var(--surface-solid); cursor:
+pointer; }
+.pager-button:disabled { opacity: .42; cursor: default; }
+.pager-button:not(:disabled):hover { border-color: var(--border-strong); }
+.page-indicator { min-width: 88px; color: var(--text-secondary); text-align: center; font-size:
+11px; }
+.technical { margin-top: 18px; }
+.technical summary {
+padding: 16px 18px;
+border: 1px solid var(--border);
+border-radius: var(--radius-md);
+color: var(--text-secondary);
+background: var(--surface);
+box-shadow: var(--shadow-soft);
+cursor: pointer;
+font-size: 13px;
+font-weight: 620;
+}
+.technical[open] summary { border-radius: var(--radius-md) var(--radius-md) 0 0; }
+.technical-body {
+display: grid;
+grid-template-columns: repeat(2, minmax(0, 1fr));
+gap: 12px;
+padding: 16px;
+border: 1px solid var(--border);
+border-top: 0;
+border-radius: 0 0 var(--radius-md) var(--radius-md);
+background: var(--surface);
+}
+.tech-card { padding: 15px; border-radius: 13px; background: var(--surface-muted); }
+.tech-title { font-size: 13px; font-weight: 700; }
+.tech-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top:
+12px; }
+.tech-label { color: var(--text-tertiary); font-size: 9px; font-weight: 700; text-transform:
+uppercase; letter-spacing: .05em; }
+.tech-value { margin-top: 3px; font-size: 12px; word-break: break-word; }
+.drawer-backdrop {
+position: fixed;
+inset: 0;
+z-index: 80;
+opacity: 0;
+visibility: hidden;
+background: rgba(0, 0, 0, .28);
+backdrop-filter: blur(3px);
+-webkit-backdrop-filter: blur(3px);
+transition: opacity .22s ease, visibility .22s ease;
+}
+.drawer-backdrop.open { opacity: 1; visibility: visible; }
+.drawer {
+position: fixed;
+top: 0;
+right: 0;
+z-index: 90;
+width: min(680px, 94vw);
+height: 100vh;
+padding: max(18px, env(safe-area-inset-top)) 0 env(safe-area-inset-bottom);
+transform: translateX(102%);
+transition: transform .28s cubic-bezier(.22,.75,.2,1);
+}
+.drawer.open { transform: translateX(0); }
+.drawer-card {
+height: 100%;
+display: flex;
+flex-direction: column;
+overflow: hidden;
+border: 1px solid var(--border);
+border-radius: 28px 0 0 28px;
+background: color-mix(in srgb, var(--surface-solid) 92%, transparent);
+backdrop-filter: blur(30px);
+-webkit-backdrop-filter: blur(30px);
+box-shadow: -24px 0 60px rgba(0,0,0,.18);
+}
+.drawer-header { display: flex; align-items: flex-start; justify-content: space-between; gap:
+20px; padding: 23px 24px 18px; border-bottom: 1px solid var(--border); }
+.drawer-kicker { color: var(--blue); font-size: 10px; font-weight: 740; letter-spacing: .06em;
+text-transform: uppercase; }
+.drawer-title { margin: 6px 0 0; font-size: 25px; line-height: 1.08; letter-spacing: -.035em;
+word-break: break-word; }
+.drawer-close { flex: 0 0 auto; width: 32px; height: 32px; display: grid; place-items: center;
+border: 0; border-radius: 50%; color: var(--text-secondary); background:
+var(--surface-muted); cursor: pointer; }
+.drawer-body { flex: 1; overflow-y: auto; padding: 20px 24px 32px; }
+.drawer-description { margin: 0 0 18px; color: var(--text-secondary); font-size: 14px;
+line-height: 1.5; }
+.detail-section { margin-top: 22px; }
+.detail-section:first-child { margin-top: 0; }
+.detail-heading { margin: 0 0 10px; font-size: 13px; font-weight: 720; }
+.detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.detail-field { padding: 13px; border-radius: 12px; background: var(--surface-muted); }
+.detail-label { color: var(--text-tertiary); font-size: 9px; font-weight: 720; letter-spacing:
+.055em; text-transform: uppercase; }
+.detail-value { margin-top: 5px; font-size: 12px; line-height: 1.35; word-break: break-word;
+}
+.drawer-footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px;
+border-top: 1px solid var(--border); }
+.history-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 13px; }
+.history-wrap th { position: static; }
+.history-wrap th, .history-wrap td { padding: 10px; font-size: 10px; }
+.history-message { max-width: 260px; white-space: normal; word-break: break-word; }
+.toast {
+position: fixed;
+left: 50%;
+bottom: 28px;
+z-index: 120;
+padding: 11px 16px;
+border: 1px solid var(--border);
+border-radius: 999px;
+color: var(--text);
+background: color-mix(in srgb, var(--surface-solid) 92%, transparent);
+backdrop-filter: blur(24px);
+-webkit-backdrop-filter: blur(24px);
+box-shadow: var(--shadow);
+opacity: 0;
+transform: translate(-50%, 14px);
+pointer-events: none;
+transition: opacity .2s ease, transform .2s ease;
+font-size: 12px;
+font-weight: 620;
+}
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+.spin { animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (max-width: 1180px) {
+.kpi-grid { grid-template-columns: repeat(3, 1fr); }
+.insights { grid-template-columns: repeat(2, 1fr); }
+.filters { grid-template-columns: minmax(260px, 1fr) repeat(2, minmax(145px, auto)); }
+}
+@media (max-width: 820px) {
+.shell, .topbar-inner { width: min(100% - 24px, 1480px); }
+.shell { padding-top: 34px; }
+.hero { grid-template-columns: 1fr; align-items: start; }
+.generated-card { width: 100%; min-width: 0; }
+.kpi-grid { grid-template-columns: repeat(2, 1fr); }
+.scope-row { align-items: flex-start; flex-direction: column; }
+.segmented { width: 100%; overflow-x: auto; }
+.segment { flex: 1 0 auto; }
+.filters { grid-template-columns: 1fr 1fr; }
+.search-wrap { grid-column: 1 / -1; }
+.technical-body { grid-template-columns: 1fr; }
+.brand-subtitle { display: none; }
+}
+@media (max-width: 560px) {
+.hero h1 { font-size: 38px; }
+.hero p { font-size: 16px; }
+.top-actions .action-label { display: none; }
+.kpi-grid, .insights { grid-template-columns: 1fr 1fr; }
+.kpi { min-height: 128px; }
+.filters { grid-template-columns: 1fr; }
+.search-wrap { grid-column: auto; }
+.pager { align-items: flex-start; flex-direction: column; }
+.pager-actions { width: 100%; justify-content: space-between; }
+.detail-grid { grid-template-columns: 1fr; }
+.drawer { width: 100vw; padding: 0; }
+.drawer-card { border-radius: 0; }
+}
+</style>
+</head>
+<body>
+<textarea id="payload" hidden>%%=v(@automationHealthPayload)=%%</textarea>
+<nav class="topbar">
+<div class="topbar-inner">
+<div class="brand">
+<div class="brand-mark" aria-hidden="true">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path
+d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93
+19.07l2.12-2.12M16.95 7.05l2.12-2.12"/><circle cx="12" cy="12" r="4"/></svg>
+</div>
+<div class="brand-copy">
+<div class="brand-title">Automation Health</div>
+<div class="brand-subtitle">Salesforce Marketing Cloud Engagement</div>
+</div>
+</div>
+<div class="top-actions">
+<button class="btn" id="exportButton" type="button" title="Exportar la vista filtrada">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path
+d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>
+<span class="action-label">Exportar</span>
+</button>
+<button class="btn btn-icon" id="themeButton" type="button" title="Cambiar tema">
+<svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.91-.1-1.35A7 7 0 0 1 12
+3Z"/></svg>
+</button>
+<button class="btn btn-primary" id="refreshButton" type="button">
+<svg id="refreshIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><path d="M20 11a8 8 0 1 0-2.34 5.66"/><path d="M20 4v7h-7"/></svg>
+<span>Actualizar</span>
+</button>
+</div>
+</div>
+</nav>
+<main class="shell">
+<section class="hero">
+<div>
+<div class="eyebrow">
+<span>●</span>
+Business Unit actual
+</div>
+<h1>Salud de Automation Studio.</h1>
+<p>Una vista operativa para identificar automatizaciones fallidas, programaciones
+vencidas, ejecuciones prolongadas y procesos sin actividad reciente.</p>
+</div>
+<aside class="generated-card">
+<div class="generated-label">Última actualización</div>
+<div class="generated-value" id="generatedAt">—</div>
+<div class="live-row"><span class="live-dot"></span> Consulta ejecutada al
+cargar</div>
+</aside>
+</section>
+<div class="message-stack">
+<div class="message message-error" id="errorMessage">
+<div class="message-icon">!</div>
+<div><div class="message-title">No fue posible cargar el dashboard</div><div
+class="message-body" id="errorText"></div></div>
+</div>
+<div class="message message-warning" id="warningMessage">
+<div class="message-icon">!</div>
+<div><div class="message-title">Información parcial</div><div class="message-body"
+id="warningText"></div></div>
+</div>
+</div>
+<section class="kpi-grid" aria-label="Indicadores principales">
+<article class="kpi" data-status="all" style="--accent: var(--blue)">
+<div class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7"
+height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14"
+width="7" height="7" rx="2"/></svg></div>
+<div class="kpi-value" id="kpiTotal">0</div><div class="kpi-label">Total en la
+vista</div>
+</article>
+<article class="kpi" data-status="3" style="--accent: var(--green)">
+<div class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><path d="m8 5 11 7-11 7V5Z"/></svg></div>
+<div class="kpi-value" id="kpiRunning">0</div><div
+class="kpi-label">Ejecutándose</div>
+</article>
+<article class="kpi" data-status="6" style="--accent: var(--cyan)">
+<div class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+<div class="kpi-value" id="kpiScheduled">0</div><div
+class="kpi-label">Programadas</div>
+</article>
+<article class="kpi" data-status="2,7" style="--accent: var(--purple)">
+<div class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><path d="M5 12h14M12 5v14"/></svg></div>
+<div class="kpi-value" id="kpiReady">0</div><div class="kpi-label">Listas / esperando
+trigger</div>
+</article>
+<article class="kpi" data-status="4" style="--accent: var(--orange)">
+<div class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><path d="M9 5v14M15 5v14"/></svg></div>
+<div class="kpi-value" id="kpiPaused">0</div><div class="kpi-label">Pausadas</div>
+</article>
+<article class="kpi" data-status="-1,0" style="--accent: var(--red)">
+<div class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2"><path d="M12 8v5M12 17h.01"/><path d="M10.3 3.6 2.6 17a2 2 0 0 0 1.73
+3h15.34a2 2 0 0 0 1.73-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/></svg></div>
+<div class="kpi-value" id="kpiFailed">0</div><div class="kpi-label">Fallidas</div>
+</article>
+</section>
+<section class="insights" aria-label="Alertas operativas">
+<article class="insight" style="--accent: var(--red)"><div
+class="insight-icon">!</div><div><div class="insight-value" id="insightCritical">0</div><div
+class="insight-label">Requieren atención inmediata</div></div></article>
+<article class="insight" style="--accent: var(--orange)"><div
+class="insight-icon">⌛</div><div><div class="insight-value"
+id="insightLongRunning">0</div><div class="insight-label">Ejecutándose por más de 2
+horas</div></div></article>
+<article class="insight" style="--accent: var(--purple)"><div
+class="insight-icon">↗</div><div><div class="insight-value"
+id="insightOverdue">0</div><div class="insight-label">Programaciones aparentemente
+vencidas</div></div></article>
+<article class="insight" style="--accent: var(--gray)"><div
+class="insight-icon">○</div><div><div class="insight-value" id="insightStale">0</div><div
+class="insight-label">Sin ejecución en los últimos 7 días</div></div></article>
+</section>
+<section class="panel">
+<div class="panel-toolbar">
+<div class="scope-row">
+<div class="segmented" role="tablist" aria-label="Tipo de automatización">
+<button class="segment active" type="button"
+data-scope="managed">Administrables</button>
+<button class="segment" type="button" data-scope="event">Journey /
+eventos</button>
+<button class="segment" type="button" data-scope="system">Internas</button>
+<button class="segment" type="button" data-scope="all">Todas</button>
+</div>
+<div class="results-summary" id="resultsSummary"><strong>0</strong>
+resultados</div>
+</div>
+<div class="filters">
+<div class="search-wrap">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle
+cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+<input class="control" id="searchInput" type="search" placeholder="Buscar nombre,
+descripción o Customer Key" autocomplete="off">
+<button class="clear-search" id="clearSearch" type="button" aria-label="Limpiar
+búsqueda">×</button>
+</div>
+<select class="control" id="statusFilter" aria-label="Filtrar por estado">
+<option value="all">Todos los estados</option>
+<option value="-1,0">Fallidas</option>
+<option value="3">Ejecutándose</option>
+<option value="6">Programadas</option>
+<option value="2">Listas</option>
+<option value="7">Esperando trigger</option>
+<option value="4">Pausadas</option>
+<option value="5">Detenidas</option>
+<option value="8">Trigger inactivo</option>
+</select>
+<select class="control" id="typeFilter" aria-label="Filtrar por tipo">
+<option value="all">Todos los tipos</option>
+<option value="scheduled">Programadas</option>
+<option value="triggered">Por trigger</option>
+<option value="unknown">Sin tipo</option>
+</select>
+<select class="control" id="healthFilter" aria-label="Filtrar por salud">
+<option value="all">Todas las condiciones</option>
+<option value="critical">Críticas</option>
+<option value="warning">Con advertencia</option>
+<option value="healthy">Sin alerta</option>
+</select>
+<select class="control" id="sortFilter" aria-label="Ordenar resultados">
+<option value="priority">Prioridad</option>
+<option value="last-desc">Ejecución más reciente</option>
+<option value="last-asc">Ejecución más antigua</option>
+<option value="next-asc">Próxima ejecución</option>
+<option value="name-asc">Nombre A–Z</option>
+<option value="name-desc">Nombre Z–A</option>
+</select>
+</div>
+</div>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Automatización</th><th>Estado</th><th>Tipo</th><th>Última
+ejecución</th><th>Próxima
+ejecución</th><th>Diagnóstico</th><th>Acción</th></tr></thead>
+<tbody id="automationBody"></tbody>
+</table>
+</div>
+<div class="pager">
+<div class="pager-copy" id="pagerCopy">Mostrando 0 resultados</div>
+<div class="pager-actions">
+<select class="control" id="pageSize" aria-label="Filas por página"
+style="min-height:34px;padding:5px 9px">
+<option value="25">25 por página</option>
+<option value="50" selected>50 por página</option>
+<option value="100">100 por página</option>
+</select>
+<button class="pager-button" id="previousPage" type="button" aria-label="Página
+anterior">‹</button>
+<div class="page-indicator" id="pageIndicator">Página 1 de 1</div>
+<button class="pager-button" id="nextPage" type="button" aria-label="Página
+siguiente">›</button>
+</div>
+</div>
+</section>
+<details class="technical">
+<summary>Información técnica de la consulta WSProxy / SOAP</summary>
+<div class="technical-body">
+<div class="tech-card" id="automationTechnical"></div>
+<div class="tech-card" id="instanceTechnical"></div>
+</div>
+</details>
+</main>
+<div class="drawer-backdrop" id="drawerBackdrop"></div>
+<aside class="drawer" id="detailDrawer" aria-hidden="true">
+<div class="drawer-card">
+<header class="drawer-header">
+<div><div class="drawer-kicker">Detalle de automatización</div><h2
+class="drawer-title" id="drawerTitle">—</h2></div>
+<button class="drawer-close" id="drawerClose" type="button"
+aria-label="Cerrar">×</button>
+</header>
+<div class="drawer-body" id="drawerBody"></div>
+<footer class="drawer-footer">
+<button class="btn" id="copyDiagnostic" type="button">Copiar diagnóstico</button>
+<button class="btn btn-primary" id="drawerDone" type="button">Listo</button>
+</footer>
+</div>
+</aside>
+<div class="toast" id="toast">Listo</div>
+<script>
+(function () {
+"use strict";
+var state = {
+data: { automations: [], instances: [], debug: {}, warnings: [], error: null },
+records: [],
+filtered: [],
+scope: "managed",
+search: "",
+status: "all",
+type: "all",
+health: "all",
+sort: "priority",
+page: 1,
+pageSize: 50,
+selected: null,
+instanceMap: {},
+instanceNameMap: {}
+};
+var STATUS = {
+"-1": { label: "Fallida", color: "var(--red)", priority: 100 },
+"0": { label: "Falló al construirse", color: "var(--red)", priority: 98 },
+"1": { label: "En construcción", color: "var(--purple)", priority: 42 },
+"2": { label: "Lista", color: "var(--cyan)", priority: 35 },
+"3": { label: "Ejecutándose", color: "var(--green)", priority: 55 },
+"4": { label: "Pausada", color: "var(--orange)", priority: 65 },
+"5": { label: "Detenida", color: "var(--gray)", priority: 48 },
+"6": { label: "Programada", color: "var(--blue)", priority: 25 },
+"7": { label: "Esperando trigger", color: "var(--purple)", priority: 28 },
+"8": { label: "Trigger inactivo", color: "var(--gray)", priority: 58 }
+};
+function byId(id) { return document.getElementById(id); }
+function text(id, value) { var element = byId(id); if (element) element.textContent = value;
+}
+function asString(value) { return value == null ? "" : String(value); }
+function normalize(value) { return asString(value).trim().toLowerCase(); }
+function escapeHtml(value) {
+return asString(value)
+.replace(/&/g, "&amp;")
+.replace(/</g, "&lt;")
+.replace(/>/g, "&gt;")
+.replace(/"/g, "&quot;")
+.replace(/'/g, "&#039;");
+}
+function decodeBase64Utf8(value) {
+var binary = atob(value);
+var bytes = new Uint8Array(binary.length);
+for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+if (window.TextDecoder) return new TextDecoder("utf-8").decode(bytes);
+var output = "";
+for (var j = 0; j < bytes.length; j++) output += String.fromCharCode(bytes[j]);
+return decodeURIComponent(escape(output));
+}
+function parseDate(value) {
+if (!value) return null;
+var date = new Date(value);
+if (isNaN(date.getTime()) || date.getFullYear() < 2000) return null;
+return date;
+}
+function formatDate(value, includeSeconds) {
+var date = value instanceof Date ? value : parseDate(value);
+if (!date) return "—";
+return date.toLocaleString("es-CO", {
+year: "numeric", month: "2-digit", day: "2-digit",
+hour: "2-digit", minute: "2-digit",
+second: includeSeconds ? "2-digit" : undefined
+});
+}
+function relativeDate(value) {
+var date = value instanceof Date ? value : parseDate(value);
+if (!date) return "Sin registro";
+var difference = Date.now() - date.getTime();
+var future = difference < 0;
+var absolute = Math.abs(difference);
+var minutes = Math.round(absolute / 60000);
+var hours = Math.round(absolute / 3600000);
+var days = Math.round(absolute / 86400000);
+var phrase;
+if (minutes < 60) phrase = minutes + " min";
+else if (hours < 24) phrase = hours + " h";
+else phrase = days + " d";
+return future ? "En " + phrase : "Hace " + phrase;
+}
+function durationLabel(milliseconds) {
+if (milliseconds == null || isNaN(milliseconds) || milliseconds < 0) return "—";
+var minutes = Math.round(milliseconds / 60000);
+if (minutes < 60) return minutes + " min";
+var hours = Math.floor(minutes / 60);
+var remaining = minutes % 60;
+return hours + " h" + (remaining ? " " + remaining + " min" : "");
+}
+function statusInfo(status) {
+return STATUS[String(Number(status))] || { label: "Desconocido (" + asString(status) +
+")", color: "var(--gray)", priority: 10 };
+}
+function classifyAutomation(automation) {
+var name = asString(automation.Name);
+var description = asString(automation.Description);
+var combined = (name + " " + description).toLowerCase();
+var looksSystem = /^\d{6,}-/.test(name) || /-ps$/i.test(name) ||
+/einstein engagement scoring|data scientists for scoring|chatmessagingwhatsapptrackingview|sfmcwhatsappbulkmessageview/i.test(combined);
+var looksEvent = /event definition automation/i.test(description) ||
+/\s-\s\d{4}-\d{2}-\d{2}t\d{2}/i.test(name);
+if (looksSystem) return "system";
+if (looksEvent) return "event";
+return "managed";
+}
+function typeKey(automation) {
+var type = normalize(automation.AutomationType);
+if (type.indexOf("trigger") >= 0) return "triggered";
+if (type.indexOf("sched") >= 0) return "scheduled";
+return "unknown";
+}
+function typeLabel(automation) {
+var key = typeKey(automation);
+if (key === "triggered") return "Por trigger";
+if (key === "scheduled") return "Programada";
+return automation.AutomationType ? asString(automation.AutomationType) : "Sin tipo";
+}
+function automationKeys(automation) {
+return [automation.ProgramID, automation.ObjectID, automation.CustomerKey]
+.map(normalize).filter(Boolean);
+}
+function instanceKeys(instance) {
+return [instance.TaskProgramID, instance.AutomationID, instance.CustomerKey]
+.map(normalize).filter(Boolean);
+}
+function buildInstanceIndexes() {
+state.instanceMap = {};
+state.instanceNameMap = {};
+(state.data.instances || []).forEach(function (instance) {
+instanceKeys(instance).forEach(function (key) {
+if (!state.instanceMap[key]) state.instanceMap[key] = [];
+state.instanceMap[key].push(instance);
+});
+var name = normalize(instance.Name);
+if (name) {
+if (!state.instanceNameMap[name]) state.instanceNameMap[name] = [];
+state.instanceNameMap[name].push(instance);
+}
+});
+function sortBucket(bucket) {
+bucket.sort(function (a, b) {
+return (parseDate(b.StartTime || b.CreatedDate) || new Date(0)) -
+(parseDate(a.StartTime || a.CreatedDate) || new Date(0));
+});
+}
+Object.keys(state.instanceMap).forEach(function (key) {
+sortBucket(state.instanceMap[key]); });
+Object.keys(state.instanceNameMap).forEach(function (key) {
+sortBucket(state.instanceNameMap[key]); });
+}
+function instancesFor(automation) {
+var output = [];
+automationKeys(automation).forEach(function (key) {
+if (state.instanceMap[key]) output = output.concat(state.instanceMap[key]);
+});
+if (!output.length) {
+var name = normalize(automation.Name);
+if (name && state.instanceNameMap[name]) output =
+output.concat(state.instanceNameMap[name]);
+}
+var seen = {};
+output = output.filter(function (instance) {
+var key = normalize(instance.InstanceID || instance.ObjectID) ||
+[normalize(instance.Name), asString(instance.StartTime),
+asString(instance.CompletedTime)].join("|");
+if (seen[key]) return false;
+seen[key] = true;
+return true;
+});
+output.sort(function (a, b) {
+return (parseDate(b.StartTime || b.CreatedDate) || new Date(0)) -
+(parseDate(a.StartTime || a.CreatedDate) || new Date(0));
+});
+return output;
+}
+function instanceLooksFailed(instance) {
+var status = Number(instance.Status);
+var message = asString(instance.StatusMessage);
+return status === -1 || status === 0 ||
+/error|failed|failure|exception|unable|invalid|timeout|aborted/i.test(message);
+}
+function buildRecord(automation, index) {
+var instances = instancesFor(automation);
+var latestInstance = instances.length ? instances[0] : null;
+var lastRun = parseDate(automation.LastRunTime) ||
+(latestInstance ? parseDate(latestInstance.StartTime || latestInstance.CreatedDate) :
+null);
+var latestCompleted = latestInstance ? parseDate(latestInstance.CompletedTime) : null;
+var rawScheduled = parseDate(automation.ScheduledTime);
+var currentStatus = Number(automation.Status);
+var validNext = currentStatus === 6 && rawScheduled && rawScheduled.getTime() >
+Date.now() ? rawScheduled : null;
+var lastErrorInstance = null;
+for (var i = 0; i < instances.length; i++) {
+if (instanceLooksFailed(instances[i])) { lastErrorInstance = instances[i]; break; }
+}
+var runningStart = currentStatus === 3 ? (lastRun || (latestInstance ?
+parseDate(latestInstance.StartTime) : null)) : null;
+var runningMilliseconds = runningStart ? Date.now() - runningStart.getTime() : null;
+var overdue = currentStatus === 6 && rawScheduled && rawScheduled.getTime() <
+Date.now();
+var stale = (currentStatus === 2 || currentStatus === 6) && (!lastRun || Date.now() -
+lastRun.getTime() > 7 * 86400000);
+var failed = currentStatus === -1 || currentStatus === 0;
+var longRunning = currentStatus === 3 && runningMilliseconds > 2 * 3600000;
+var healthKey = "healthy";
+var healthLabel = "Sin alerta";
+var healthColor = "var(--green)";
+var healthPriority = 0;
+if (failed) {
+healthKey = "critical"; healthLabel = "Fallida"; healthColor = "var(--red)"; healthPriority
+= 100;
+} else if (longRunning) {
+healthKey = "critical"; healthLabel = "Ejecución prolongada"; healthColor =
+"var(--red)"; healthPriority = 92;
+} else if (overdue) {
+healthKey = "warning"; healthLabel = "Programación vencida"; healthColor =
+"var(--orange)"; healthPriority = 78;
+} else if (stale) {
+healthKey = "warning"; healthLabel = "Sin actividad reciente"; healthColor =
+"var(--orange)"; healthPriority = 66;
+} else if (currentStatus === 4) {
+healthKey = "warning"; healthLabel = "Pausada"; healthColor = "var(--orange)";
+healthPriority = 54;
+} else if (currentStatus === 8) {
+healthKey = "warning"; healthLabel = "Trigger inactivo"; healthColor = "var(--gray)";
+healthPriority = 50;
+}
+return {
+id: index,
+automation: automation,
+instances: instances,
+category: classifyAutomation(automation),
+type: typeKey(automation),
+typeLabel: typeLabel(automation),
+status: currentStatus,
+statusInfo: statusInfo(currentStatus),
+lastRun: lastRun,
+latestCompleted: latestCompleted,
+rawScheduled: rawScheduled,
+nextRun: validNext,
+lastErrorInstance: lastErrorInstance,
+runningMilliseconds: runningMilliseconds,
+flags: { failed: failed, longRunning: longRunning, overdue: overdue, stale: stale },
+health: { key: healthKey, label: healthLabel, color: healthColor, priority: healthPriority }
+};
+}
+function scopeLabel(scope) {
+return { managed: "Administrables", event: "Journey / eventos", system: "Internas", all:
+"Todas" }[scope] || "Todas";
+}
+function categoryBadge(category) {
+var map = {
+managed: { label: "Administrable", color: "var(--blue)" },
+event: { label: "Journey / evento", color: "var(--purple)" },
+system: { label: "Interna", color: "var(--gray)" }
+};
+var value = map[category] || map.managed;
+return '<span class="badge" style="--badge-color:' + value.color + '">' +
+escapeHtml(value.label) + '</span>';
+}
+function statusBadge(record) {
+return '<span class="badge" style="--badge-color:' + record.statusInfo.color + '"><span class="badge-dot"></span>' + escapeHtml(record.statusInfo.label) + '</span>';
+}
+function healthBadge(record) {
+var symbol = record.health.key === "critical" ? "!" : record.health.key === "warning" ?
+"△" : "✓";
+return '<span class="health" style="--health-color:' + record.health.color + '"><span class="health-icon">' + symbol + '</span>' + escapeHtml(record.health.label) + '</span>';
+}
+function applyFilters() {
+var query = normalize(state.search);
+var acceptedStatuses = state.status === "all" ? null :
+state.status.split(",").map(Number);
+state.filtered = state.records.filter(function (record) {
+if (state.scope !== "all" && record.category !== state.scope) return false;
+if (acceptedStatuses && acceptedStatuses.indexOf(record.status) < 0) return false;
+if (state.type !== "all" && record.type !== state.type) return false;
+if (state.health !== "all" && record.health.key !== state.health) return false;
+if (query) {
+var automation = record.automation;
+var searchable = normalize([
+automation.Name, automation.Description, automation.CustomerKey,
+automation.ProgramID, automation.CategoryID, record.typeLabel,
+record.statusInfo.label, record.health.label
+].join(" "));
+if (searchable.indexOf(query) < 0) return false;
+}
+return true;
+});
+state.filtered.sort(function (a, b) {
+if (state.sort === "name-asc") return
+asString(a.automation.Name).localeCompare(asString(b.automation.Name), "es");
+if (state.sort === "name-desc") return
+asString(b.automation.Name).localeCompare(asString(a.automation.Name), "es");
+if (state.sort === "last-desc") return (b.lastRun ? b.lastRun.getTime() : 0) - (a.lastRun ?
+a.lastRun.getTime() : 0);
+if (state.sort === "last-asc") return (a.lastRun ? a.lastRun.getTime() :
+Number.MAX_SAFE_INTEGER) - (b.lastRun ? b.lastRun.getTime() :
+Number.MAX_SAFE_INTEGER);
+if (state.sort === "next-asc") return (a.nextRun ? a.nextRun.getTime() :
+Number.MAX_SAFE_INTEGER) - (b.nextRun ? b.nextRun.getTime() :
+Number.MAX_SAFE_INTEGER);
+var priorityDifference = (b.health.priority + b.statusInfo.priority) - (a.health.priority +
+a.statusInfo.priority);
+if (priorityDifference) return priorityDifference;
+return asString(a.automation.Name).localeCompare(asString(b.automation.Name),
+"es");
+});
+var totalPages = Math.max(1, Math.ceil(state.filtered.length / state.pageSize));
+if (state.page > totalPages) state.page = totalPages;
+if (state.page < 1) state.page = 1;
+}
+function scopeRecords() {
+return state.records.filter(function (record) { return state.scope === "all" ||
+record.category === state.scope; });
+}
+function renderKpis() {
+var records = scopeRecords();
+function countStatus(values) { return records.filter(function (record) { return
+values.indexOf(record.status) >= 0; }).length; }
+text("kpiTotal", records.length.toLocaleString("es-CO"));
+text("kpiRunning", countStatus([3]).toLocaleString("es-CO"));
+text("kpiScheduled", countStatus([6]).toLocaleString("es-CO"));
+text("kpiReady", countStatus([2, 7]).toLocaleString("es-CO"));
+text("kpiPaused", countStatus([4]).toLocaleString("es-CO"));
+text("kpiFailed", countStatus([-1, 0]).toLocaleString("es-CO"));
+text("insightCritical", records.filter(function (record) { return record.health.key ===
+"critical"; }).length.toLocaleString("es-CO"));
+text("insightLongRunning", records.filter(function (record) { return
+record.flags.longRunning; }).length.toLocaleString("es-CO"));
+text("insightOverdue", records.filter(function (record) { return record.flags.overdue;
+}).length.toLocaleString("es-CO"));
+text("insightStale", records.filter(function (record) { return record.flags.stale;
+}).length.toLocaleString("es-CO"));
+}
+function renderTable() {
+applyFilters();
+renderKpis();
+var body = byId("automationBody");
+var total = state.filtered.length;
+var totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+var start = total ? (state.page - 1) * state.pageSize : 0;
+var end = Math.min(start + state.pageSize, total);
+var pageRecords = state.filtered.slice(start, end);
+byId("resultsSummary").innerHTML = '<strong>' + total.toLocaleString("es-CO") +
+'</strong> resultados · ' + escapeHtml(scopeLabel(state.scope));
+text("pagerCopy", total ? "Mostrando " + (start + 1).toLocaleString("es-CO") + "–" +
+end.toLocaleString("es-CO") + " de " + total.toLocaleString("es-CO") : "Mostrando 0 resultados");
+text("pageIndicator", "Página " + state.page + " de " + totalPages);
+byId("previousPage").disabled = state.page <= 1;
+byId("nextPage").disabled = state.page >= totalPages;
+if (!pageRecords.length) {
+body.innerHTML = '<tr><td colspan="7"><div class="empty-state"><div class="empty-icon">⌕</div><div class="empty-title">No encontramos coincidencias</div><div class="empty-copy">Ajusta la búsqueda o los filtros. La vista inicial muestra únicamente las automatizaciones administrables.</div></div></td></tr>';
+return;
+}
+var html = "";
+pageRecords.forEach(function (record) {
+var automation = record.automation;
+var description = asString(automation.Description);
+var lastError = record.lastErrorInstance ?
+asString(record.lastErrorInstance.StatusMessage) : "";
+html += '<tr>' +
+'<td class="name-cell"><div class="automation-name">' +
+escapeHtml(automation.Name || "Sin nombre") + '</div>' +
+(description ? '<div class="automation-description" title="' +
+escapeHtml(description) + '">' + escapeHtml(description) + '</div>' : '') +
+'<div class="name-meta">' + categoryBadge(record.category) +
+(automation.CustomerKey ? '<span class="badge" style="--badge-color:var(--text-tertiary)" title="Customer Key">' +
+escapeHtml(asString(automation.CustomerKey).substring(0, 34)) + '</span>' : '') +
+'</div></td>' +
+'<td>' + statusBadge(record) + '</td>' +
+'<td><div class="date-primary">' + escapeHtml(record.typeLabel) + '</div><div class="date-secondary">' + escapeHtml(asString(automation.AutomationType || "—")) +
+'</div></td>' +
+'<td><div class="date-primary">' + escapeHtml(formatDate(record.lastRun)) +
+'</div><div class="date-secondary">' + escapeHtml(relativeDate(record.lastRun)) +
+'</div></td>' +
+'<td><div class="date-primary">' + escapeHtml(formatDate(record.nextRun)) +
+'</div><div class="date-secondary">' + escapeHtml(record.nextRun ?
+relativeDate(record.nextRun) : (record.rawScheduled && record.flags.overdue ? "Fecha vencida" : "No aplica")) + '</div></td>' +
+'<td title="' + escapeHtml(lastError) + '">' + healthBadge(record) + '</td>' +
+'<td><button class="row-action" type="button" data-record-id="' + record.id + '">Ver detalle</button></td>' +
+'</tr>';
+});
+body.innerHTML = html;
+}
+function field(label, value) {
+return '<div class="detail-field"><div class="detail-label">' + escapeHtml(label) +
+'</div><div class="detail-value">' + escapeHtml(value == null || value === "" ? "—" : value) +
+'</div></div>';
+}
+function historyTable(record) {
+var instances = record.instances.slice(0, 10);
+if (!instances.length) {
+return '<div class="empty-state" style="padding:32px 16px"><div class="empty-title" style="font-size:15px">Sin historial relacionado</div><div class="empty-copy">La consulta SOAP no devolvió instancias que pudieran vincularse con esta automatización.</div></div>';
+}
+var html = '<div class="history-wrap"><table><thead><tr><th>Estado</th><th>Inicio</th><th>Finalización</t h><th>Duración</th><th>Mensaje</th></tr></thead><tbody>';
+instances.forEach(function (instance) {
+var info = statusInfo(instance.Status);
+var start = parseDate(instance.StartTime || instance.CreatedDate);
+var completed = parseDate(instance.CompletedTime);
+var duration = start && completed ? completed.getTime() - start.getTime() : null;
+html += '<tr><td><span class="badge" style="--badge-color:' + info.color + '">' +
+escapeHtml(info.label) + '</span></td>' +
+'<td>' + escapeHtml(formatDate(start)) + '</td><td>' +
+escapeHtml(formatDate(completed)) + '</td><td>' + escapeHtml(durationLabel(duration)) +
+'</td>' +
+'<td class="history-message">' + escapeHtml(instance.StatusMessage || "—") +
+'</td></tr>';
+});
+return html + '</tbody></table></div>';
+}
+function diagnosticText(record) {
+var automation = record.automation;
+var lines = [
+"Diagnóstico de Automation Studio",
+"Automatización: " + (automation.Name || "Sin nombre"),
+"Estado: " + record.statusInfo.label + " (" + record.status + ")",
+"Tipo: " + record.typeLabel,
+"Clasificación: " + scopeLabel(record.category),
+"Última ejecución: " + formatDate(record.lastRun),
+"Próxima ejecución válida: " + formatDate(record.nextRun),
+"Diagnóstico: " + record.health.label,
+"Customer Key: " + (automation.CustomerKey || "—"),
+"Program ID: " + (automation.ProgramID || "—"),
+"Instancias relacionadas: " + record.instances.length
+];
+if (record.lastErrorInstance && record.lastErrorInstance.StatusMessage)
+lines.push("Último mensaje de error: " + record.lastErrorInstance.StatusMessage);
+return lines.join("\n");
+}
+function openDrawer(record) {
+state.selected = record;
+var automation = record.automation;
+text("drawerTitle", automation.Name || "Sin nombre");
+var body = '<p class="drawer-description">' + escapeHtml(automation.Description ||
+"Esta automatización no tiene descripción.") + '</p>' +
+'<div class="detail-section"><h3 class="detail-heading">Estado operativo</h3><div class="detail-grid">' +
+field("Estado", record.statusInfo.label + " (" + record.status + ")") +
+field("Diagnóstico", record.health.label) +
+field("Tipo", record.typeLabel) +
+field("Clasificación", scopeLabel(record.category)) +
+field("Última ejecución", formatDate(record.lastRun)) +
+field("Próxima ejecución válida", formatDate(record.nextRun)) +
+field("Fecha programada SOAP", formatDate(record.rawScheduled)) +
+field("Duración actual", record.status === 3 ?
+durationLabel(record.runningMilliseconds) : "No aplica") +
+'</div></div>' +
+'<div class="detail-section"><h3 class="detail-heading">Identificadores y metadatos</h3><div class="detail-grid">' +
+field("Customer Key", automation.CustomerKey) +
+field("Program ID", automation.ProgramID) +
+field("Object ID", automation.ObjectID) +
+field("Category ID", automation.CategoryID) +
+field("Creada", formatDate(automation.CreatedDate)) +
+field("Modificada", formatDate(automation.ModifiedDate)) +
+field("Último guardado", formatDate(automation.LastSaveDate)) +
+field("Recurrence ID", automation.RecurrenceID) +
+'</div></div>' +
+'<div class="detail-section"><h3 class="detail-heading">Historial reciente (' +
+record.instances.length + ' relacionado' + (record.instances.length === 1 ? '' : 's') + ')</h3>' +
+historyTable(record) + '</div>';
+byId("drawerBody").innerHTML = body;
+byId("detailDrawer").classList.add("open");
+byId("drawerBackdrop").classList.add("open");
+byId("detailDrawer").setAttribute("aria-hidden", "false");
+document.body.style.overflow = "hidden";
+}
+function closeDrawer() {
+byId("detailDrawer").classList.remove("open");
+byId("drawerBackdrop").classList.remove("open");
+byId("detailDrawer").setAttribute("aria-hidden", "true");
+document.body.style.overflow = "";
+}
+function csvEscape(value) {
+var textValue = asString(value).replace(/"/g, '""');
+return '"' + textValue + '"';
+}
+function exportCsv() {
+applyFilters();
+var rows = [["Nombre", "Descripción", "Clasificación", "Estado", "Código", "Tipo",
+"Última ejecución", "Próxima ejecución", "Diagnóstico", "Customer Key", "Program ID"]];
+state.filtered.forEach(function (record) {
+var automation = record.automation;
+rows.push([
+automation.Name, automation.Description, scopeLabel(record.category),
+record.statusInfo.label, record.status,
+record.typeLabel, formatDate(record.lastRun), formatDate(record.nextRun),
+record.health.label,
+automation.CustomerKey, automation.ProgramID
+]);
+});
+var content = "\uFEFF" + rows.map(function (row) { return row.map(csvEscape).join(";");
+}).join("\r\n");
+var blob = new Blob([content], { type: "text/csv;charset=utf-8" });
+var url = URL.createObjectURL(blob);
+var link = document.createElement("a");
+link.href = url;
+link.download = "automation-health-" + new Date().toISOString().slice(0, 10) + ".csv";
+document.body.appendChild(link);
+link.click();
+document.body.removeChild(link);
+URL.revokeObjectURL(url);
+showToast("Vista exportada");
+}
+var toastTimer = null;
+function showToast(message) {
+text("toast", message);
+byId("toast").classList.add("show");
+clearTimeout(toastTimer);
+toastTimer = setTimeout(function () { byId("toast").classList.remove("show"); }, 1800);
+}
+function renderTechnical() {
+function card(title, debug) {
+debug = debug || {};
+return '<div class="tech-title">' + escapeHtml(title) + '</div><div class="tech-grid">' +
+'<div><div class="tech-label">Registros</div><div class="tech-value">' +
+Number(debug.count || 0).toLocaleString("es-CO") + '</div></div>' +
+'<div><div class="tech-label">Páginas</div><div class="tech-value">' +
+escapeHtml(debug.pages || 0) + '</div></div>' +
+'<div><div class="tech-label">SOAP</div><div class="tech-value">' +
+escapeHtml(debug.status || "—") + '</div></div>' +
+'<div><div class="tech-label">Columnas</div><div class="tech-value">Set ' +
+escapeHtml(debug.columnSet || "—") + '</div></div>' +
+'<div><div class="tech-label">Truncada</div><div class="tech-value">' +
+(debug.truncated ? "Sí" : "No") + '</div></div>' +
+'<div><div class="tech-label">Modo</div><div class="tech-value">' +
+escapeHtml(debug.mode || "—") + '</div></div>' +
+'</div>';
+}
+byId("automationTechnical").innerHTML = card("Automation", state.data.debug &&
+state.data.debug.automations);
+byId("instanceTechnical").innerHTML = card("AutomationInstance", state.data.debug
+&& state.data.debug.instances);
+}
+function setTheme(theme) {
+document.documentElement.setAttribute("data-theme", theme);
+localStorage.setItem("automationHealthTheme", theme);
+}
+function initialiseTheme() {
+var saved = localStorage.getItem("automationHealthTheme");
+var theme = saved || (window.matchMedia &&
+window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+setTheme(theme);
+}
+function refreshPage() {
+byId("refreshIcon").classList.add("spin");
+var url = new URL(window.location.href);
+url.searchParams.set("refresh", Date.now());
+window.location.href = url.toString();
+}
+function bindEvents() {
+document.querySelectorAll(".segment").forEach(function (button) {
+button.addEventListener("click", function () {
+document.querySelectorAll(".segment").forEach(function (item) {
+item.classList.remove("active"); });
+button.classList.add("active");
+state.scope = button.getAttribute("data-scope");
+state.page = 1;
+renderTable();
+});
+});
+var debounce = null;
+byId("searchInput").addEventListener("input", function () {
+var value = this.value;
+byId("clearSearch").classList.toggle("visible", !!value);
+clearTimeout(debounce);
+debounce = setTimeout(function () { state.search = value; state.page = 1;
+renderTable(); }, 220);
+});
+byId("clearSearch").addEventListener("click", function () {
+byId("searchInput").value = "";
+this.classList.remove("visible");
+state.search = "";
+state.page = 1;
+renderTable();
+});
+[["statusFilter", "status"], ["typeFilter", "type"], ["healthFilter", "health"], ["sortFilter",
+"sort"]].forEach(function (binding) {
+byId(binding[0]).addEventListener("change", function () { state[binding[1]] = this.value;
+state.page = 1; renderTable(); });
+});
+byId("pageSize").addEventListener("change", function () { state.pageSize =
+Number(this.value); state.page = 1; renderTable(); });
+byId("previousPage").addEventListener("click", function () { if (state.page > 1) {
+state.page--; renderTable(); window.scrollTo({ top:
+byId("automationBody").getBoundingClientRect().top + window.scrollY - 160, behavior:
+"smooth" }); } });
+byId("nextPage").addEventListener("click", function () { var pages = Math.max(1,
+Math.ceil(state.filtered.length / state.pageSize)); if (state.page < pages) { state.page++;
+renderTable(); window.scrollTo({ top: byId("automationBody").getBoundingClientRect().top +
+window.scrollY - 160, behavior: "smooth" }); } });
+document.querySelectorAll(".kpi").forEach(function (card) {
+card.addEventListener("click", function () {
+var status = card.getAttribute("data-status");
+state.status = status;
+byId("statusFilter").value = status;
+state.page = 1;
+renderTable();
+});
+});
+byId("automationBody").addEventListener("click", function (event) {
+var button = event.target.closest("[data-record-id]");
+if (!button) return;
+var recordId = Number(button.getAttribute("data-record-id"));
+var record = state.records.find(function (item) { return item.id === recordId; });
+if (record) openDrawer(record);
+});
+["drawerClose", "drawerDone"].forEach(function (id) { byId(id).addEventListener("click",
+closeDrawer); });
+byId("drawerBackdrop").addEventListener("click", closeDrawer);
+document.addEventListener("keydown", function (event) { if (event.key === "Escape")
+closeDrawer(); });
+byId("copyDiagnostic").addEventListener("click", function () {
+if (!state.selected) return;
+var value = diagnosticText(state.selected);
+if (navigator.clipboard && navigator.clipboard.writeText) {
+navigator.clipboard.writeText(value).then(function () { showToast("Diagnóstico copiado"); });
+} else {
+var textarea = document.createElement("textarea"); textarea.value = value;
+document.body.appendChild(textarea); textarea.select(); document.execCommand("copy");
+document.body.removeChild(textarea); showToast("Diagnóstico copiado");
+}
+});
+byId("exportButton").addEventListener("click", exportCsv);
+byId("refreshButton").addEventListener("click", refreshPage);
+byId("themeButton").addEventListener("click", function () {
+setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" :
+"dark"); });
+}
+function showMessages() {
+if (state.data.error) {
+byId("errorMessage").classList.add("show");
+text("errorText", state.data.error);
+}
+if (state.data.warnings && state.data.warnings.length) {
+byId("warningMessage").classList.add("show");
+text("warningText", state.data.warnings.join(" · "));
+}
+}
+function initialize() {
+initialiseTheme();
+bindEvents();
+try {
+var encoded = byId("payload").value.trim();
+if (!encoded) throw new Error("La CloudPage no devolvió el payload del servidor.");
+state.data = JSON.parse(decodeBase64Utf8(encoded));
+showMessages();
+text("generatedAt", state.data.generatedAt ? formatDate(state.data.generatedAt, true)
+: formatDate(new Date(), true));
+renderTechnical();
+if (!state.data.authorized || state.data.error) {
+state.records = [];
+renderTable();
+return;
+}
+state.data.automations = state.data.automations || [];
+state.data.instances = state.data.instances || [];
+buildInstanceIndexes();
+state.records = state.data.automations.map(buildRecord);
+renderTable();
+} catch (error) {
+state.data.error = "No fue posible interpretar los datos: " + error.message;
+showMessages();
+renderTable();
+}
+}
+initialize();
+})();
+</script>
+</body>
+</html>
