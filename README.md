@@ -53,13 +53,13 @@ No requiere paquetes, compilación ni dependencias externas: HTML, CSS, SSJS y J
 6. Publica la CloudPage únicamente después de aplicar el control de acceso.
 7. Abre la página protegida y comprueba la sección técnica. Puedes usar `days=7`, `days=14` o `days=30` para ajustar el historial.
 
-Con `ACCESS_TOKEN` vacío el código queda bloqueado por defecto y devuelve “Acceso no autorizado”. El parámetro `token` incluido en la implementación es una protección mínima para entornos controlados: los secretos en una URL pueden quedar registrados en historial, logs, analítica o sistemas intermedios, por lo que no sustituye autenticación real.
+Con `ACCESS_TOKEN` vacío el control incluido queda desactivado y la CloudPage no exige el parámetro `token`. No publiques la página en ese estado sin una capa externa de acceso. El parámetro `token` incluido en la implementación es una protección mínima para entornos controlados: los secretos en una URL pueden quedar registrados en historial, logs, analítica o sistemas intermedios, por lo que no sustituye autenticación real.
 
 ## Configuración
 
 | Opción | Valor inicial | Propósito |
 | --- | ---: | --- |
-| `ACCESS_TOKEN` | `""` | Bloquea el acceso mientras no exista una configuración privada. |
+| `ACCESS_TOKEN` | `""` | Control opcional por parámetro. Vacío desactiva ese control; protege la CloudPage antes de publicarla. |
 | `DEFAULT_LOOKBACK_DAYS` | `14` | Ventana inicial del historial de ejecuciones. |
 | `MAX_AUTOMATION_PAGES` | `50` | Máximo de páginas SOAP para automatizaciones. |
 | `MAX_INSTANCE_PAGES` | `12` | Máximo de páginas SOAP para instancias. |
@@ -105,4 +105,3 @@ La consulta permanece en el contexto de la Business Unit actual. Para otras unid
 ## Licencia
 
 Distribuido bajo la licencia MIT. Consulta [LICENSE](LICENSE).
-
